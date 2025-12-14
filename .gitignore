@@ -1,0 +1,82 @@
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock
+
+# C/C++ build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+depacker
+hash_search
+manifest_parser
+
+# Go
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+
+# Dependency directories
+vendor/
+
+# Go workspace file
+go.work
+
+# Project-specific
+# Cache directories
+cache/
+downloader/cache/
+*.cache
+
+# Output directories
+output/
+Extracted/
+
+# Large data files
+*.manifest
+*.chunkdb
+*.usmap
+*.bin
+*.ini
+
+# Hash files (generated)
+*_hashes*.txt
+hashes-*.txt
+*-hashes*.txt
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
+# Build artifacts
+build/
+dist/
