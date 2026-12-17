@@ -107,8 +107,7 @@ pub struct DownloadTask {
 #[derive(Debug)]
 pub struct DownloadResult {
     pub path: std::path::PathBuf,
-    pub data: Vec<u8>,
+    pub size: u64,
     pub was_cached: bool,
     pub verified: bool,
 }
-

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::config::canonical_bundle_folder;
 use crate::parser::{decompress_chunk, parse_chunkdb};
 use crate::types::{FileEntry, GUID};
 use crate::utils::wrap_disk_full_error;
@@ -208,7 +209,8 @@ pub fn extract_tag_files(
     installed_files: Option<&HashSet<String>>,
     force: bool,
 ) -> Result<TagExtractionResult> {
-    let base_output = output_dir.join("InstalledBundles").join(tag);
+    let folder_tag = canonical_bundle_folder(tag);
+    let base_output = output_dir.join("InstalledBundles").join(folder_tag);
     fs::create_dir_all(&base_output)
         .map_err(|e| wrap_disk_full_error(e, "while creating tag output directory"))?;
 

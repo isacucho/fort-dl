@@ -48,3 +48,65 @@ pub fn wrap_disk_full_error(err: std::io::Error, context: &str) -> anyhow::Error
         anyhow::Error::from(err).context(context.to_string())
     }
 }
+
+/// Try to extract a build version string from manifest bytes.
+/// Example: "++Fortnite+Release-39.40-CL-50577083-IOS"
+pub fn extract_build_version_from_manifest_bytes(data: &[u8]) -> Option<String> {
+    const NEEDLE: &str = "++Fortnite+Release-";
+    let needle = NEEDLE.as_bytes();
+
+    let mut i = 0;
+    while i + needle.len() <= data.len() {
+        if &data[i..i + needle.len()] == needle {
+            let mut end = i + needle.len();
+            while end < data.len() {
+                let b = data[end];
+                let is_allowed = (b'0'..=b'9').contains(&b)
+                    || (b'a'..=b'z').contains(&b)
+                    || (b'A'..=b'Z').contains(&b)
+                    || b == b'+' || b == b'-' || b == b'.' || b == b'_';
+                if !is_allowed {
+                    break;
+                }
+                end += 1;
+            }
+            if end > i + needle.len() {
+                return String::from_utf8(data[i..end].to_vec()).ok();
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Derive the branch portion from a full build version string.
+/// Example: "++Fortnite+Release-39.40-CL-50577083-IOS" -> "++Fortnite+Release-39.40"
+pub fn branch_from_build_version(build_version: &str) -> Option<String> {
+    if let Some(pos) = build_version.find("-CL-") {
+        return Some(build_version[..pos].to_string());
+    }
+    None
+}
+
+/// Check if a build version string looks "full" (includes CL and platform).
+pub fn is_full_build_version(build_version: &str) -> bool {
+    build_version.contains("-CL-") && (build_version.ends_with("-IOS") || build_version.ends_with("-Android"))
+}
+
+#[derive(serde::Deserialize)]
+struct CloudContent {
+    #[serde(rename = "BuildVersion")]
+    build_version: String,
+    #[serde(rename = "Platform")]
+    platform: String,
+}
+
+/// Read cloudcontent.json and return a full target version string if possible.
+pub fn read_cloudcontent_target_version(path: &std::path::Path) -> Option<String> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let parsed: CloudContent = serde_json::from_str(&data).ok()?;
+    if parsed.build_version.is_empty() || parsed.platform.is_empty() {
+        return None;
+    }
+    Some(format!("{}-{}", parsed.build_version, parsed.platform))
+}

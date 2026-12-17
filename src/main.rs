@@ -12,14 +12,24 @@ use clap::Parser;
 use indicatif::MultiProgress;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 use std::sync::atomic::Ordering;
 
-use config::{get_layer_tags, get_tag_layer, get_available_layers, BASE_URL};
+use config::{canonical_bundle_folder, get_available_layers, get_layer_tags, get_tag_layer, BASE_URL};
 use downloader::{download_file_with_progress, download_files_parallel};
 use extractor::{build_tag_chunk_map, extract_tag_files, ChunkIndex};
 use parser::{build_size_map, parse_full_ini, parse_full_ini_with_sizes, parse_manifest};
 use scanner::{scan_installation, get_installed_files, ScanResult};
-use utils::{format_bytes, wrap_disk_full_error};
+use utils::{
+    branch_from_build_version,
+    extract_build_version_from_manifest_bytes,
+    format_bytes,
+    is_full_build_version,
+    read_cloudcontent_target_version,
+    wrap_disk_full_error,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "fort-dl")]
@@ -55,8 +65,8 @@ struct Args {
     #[arg(long)]
     list_tags: bool,
 
-    /// Only download, don't extract (requires --keep-cache)
-    #[arg(long, requires = "keep_cache")]
+    /// Only download, don't extract
+    #[arg(long)]
     download_only: bool,
 
     /// Download all available tags
@@ -94,6 +104,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let output_arg_explicitly_set = output_arg_was_explicitly_set();
     let args = Args::parse();
 
     let multi_progress = MultiProgress::new();
@@ -119,6 +130,7 @@ async fn main() -> Result<()> {
 
     let client = reqwest::Client::builder()
         .user_agent("EpicGamesLauncher/1.0")
+        .no_proxy()
         .pool_max_idle_per_host(args.concurrency)
         .build()?;
 
@@ -232,6 +244,14 @@ async fn main() -> Result<()> {
             manifest.files.len()
         );
     }
+    let build_version_from_manifest = extract_build_version_from_manifest_bytes(&manifest_data);
+    let branch_from_manifest = build_version_from_manifest
+        .as_ref()
+        .and_then(|v| branch_from_build_version(v));
+    let cloudcontent_path = std::path::Path::new(
+        "/Applications/Fortnite.app/Wrapper/FortniteClient-IOS-Shipping.app/Cloud/cloudcontent.json",
+    );
+    let cloudcontent_target_version = read_cloudcontent_target_version(cloudcontent_path);
 
     if args.scan || args.verify {
         let result = handle_scan_verify(&args, &manifest, &multi_progress);
@@ -481,9 +501,95 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Populate ChunkDownload cache so the game can reuse chunkdbs without re-downloading.
+    if output_arg_explicitly_set {
+        wait_for_fortnite_to_close();
+    }
+
+    if !args.quiet {
+        println!("Populating ChunkDownload cache...");
+    }
+    if let Err(e) = populate_chunkdownload_cache(
+        &persistent_dir,
+        &tags,
+        &selected_tags,
+        &cache_dir,
+    ) {
+        eprintln!("Warning: Failed to populate ChunkDownload cache: {}", e);
+    }
+
     if args.download_only {
+        if bundles_dir.exists() {
+            let existing_journal = scan_result.as_ref().and_then(|sr| sr.journal.as_ref());
+            let target_version = match cloudcontent_target_version.as_ref() {
+                Some(v) if is_full_build_version(v) => Some(v.clone()),
+                _ => None,
+            }
+            .or_else(|| {
+                build_version_from_manifest
+                    .as_ref()
+                    .and_then(|v| if is_full_build_version(v) { Some(v.clone()) } else { None })
+            })
+            .or_else(|| cloudcontent_target_version.clone())
+            .or_else(|| build_version_from_manifest.clone());
+
+            let branch = target_version
+                .as_ref()
+                .and_then(|v| branch_from_build_version(v))
+                .or_else(|| branch_from_manifest.clone())
+                .or_else(|| existing_journal.map(|j| j.branch.clone()))
+                .unwrap_or_else(|| "++Fortnite+Release-39.10".to_string());
+
+            let all_installed_tags: Vec<String> = if let Some(existing) = existing_journal {
+                let mut all_tags: Vec<String> = existing.tags.keys().cloned().collect();
+                for tag in &selected_tags {
+                    if !all_tags.contains(tag) {
+                        all_tags.push(tag.clone());
+                    }
+                }
+                all_tags
+            } else {
+                selected_tags.clone()
+            };
+
+            let all_tags_with_files: Vec<String> = if let Some(sr) = &scan_result {
+                let mut all_files: Vec<String> = sr.installed_tags.clone();
+                for tag in &selected_tags {
+                    if !all_files.contains(tag) {
+                        all_files.push(tag.clone());
+                    }
+                }
+                all_files
+            } else {
+                selected_tags.clone()
+            };
+
+            if let Err(e) = journal::generate_journal(
+                &persistent_dir,
+                manifest_id,
+                &branch,
+                &all_installed_tags,
+                &all_tags_with_files,
+                existing_journal,
+            ) {
+                eprintln!(
+                    "Warning: Failed to generate ManifestArchive.journal during download-only: {}",
+                    e
+                );
+            }
+        }
+
         println!("Download complete (--download-only specified)");
-        println!("Cache directory preserved at: {}", cache_dir.display());
+        if !args.keep_cache {
+            if !args.quiet {
+                println!("Cleaning up cache directory...");
+            }
+            if let Err(e) = std::fs::remove_dir_all(&cache_dir) {
+                eprintln!("Warning: Failed to clean up cache directory: {}", e);
+            }
+        } else {
+            println!("Cache directory preserved at: {}", cache_dir.display());
+        }
         return Ok(());
     }
 
@@ -588,9 +694,31 @@ async fn main() -> Result<()> {
         tags_with_files.clone()
     };
 
+    let target_version = match cloudcontent_target_version.as_ref() {
+        Some(v) if is_full_build_version(v) => Some(v.clone()),
+        _ => None,
+    }
+    .or_else(|| {
+        build_version_from_manifest
+            .as_ref()
+            .and_then(|v| if is_full_build_version(v) { Some(v.clone()) } else { None })
+    })
+    .or_else(|| cloudcontent_target_version.clone())
+    .or_else(|| build_version_from_manifest.clone());
+
+    let branch = target_version
+        .as_ref()
+        .and_then(|v| branch_from_build_version(v))
+        .or_else(|| branch_from_manifest.clone())
+        .or_else(|| existing_journal.map(|j| j.branch.clone()))
+        .unwrap_or_else(|| "++Fortnite+Release-39.10".to_string());
+
+    let target_version = target_version.unwrap_or_else(|| branch.clone());
+
     if let Err(e) = journal::generate_journal(
         &persistent_dir,
         manifest_id,
+        &branch,
         &all_installed_tags,
         &all_tags_with_files,
         existing_journal,
@@ -600,6 +728,7 @@ async fn main() -> Result<()> {
 
     if let Err(e) = journal::generate_install_bundle_report(
         &persistent_dir,
+        &target_version,
         &all_tags_with_files,
         &tag_sizes,
     ) {
@@ -622,7 +751,7 @@ async fn main() -> Result<()> {
     }
 
     // Clean up cache if not keeping it
-    if !args.keep_cache && args.cache.is_none() {
+    if !args.keep_cache {
         if !args.quiet {
             println!("Cleaning up cache directory...");
         }
@@ -634,6 +763,64 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn running_fortnite_processes() -> Vec<String> {
+    let output = match Command::new("ps").args(["-axo", "comm="]).output() {
+        Ok(out) => out,
+        Err(_) => return Vec::new(),
+    };
+
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let mut fortnite_processes: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| line.to_ascii_lowercase().contains("fortnite"))
+        .map(|line| line.to_string())
+        .collect();
+
+    fortnite_processes.sort();
+    fortnite_processes.dedup();
+    fortnite_processes
+}
+
+fn output_arg_was_explicitly_set() -> bool {
+    let mut args = std::env::args().skip(1).peekable();
+
+    while let Some(arg) = args.next() {
+        if arg == "-o" || arg == "--output" {
+            return true;
+        }
+        if arg.starts_with("--output=") {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn wait_for_fortnite_to_close() {
+    let mut warned = false;
+
+    loop {
+        let running = running_fortnite_processes();
+        if running.is_empty() {
+            break;
+        }
+
+        if !warned {
+            eprintln!(
+                "Fortnite is still running ({}). Close Fortnite to continue install/download...",
+                running.join(", ")
+            );
+            warned = true;
+        }
+        thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Handle scan-only mode (no manifest required)
@@ -736,3 +923,53 @@ fn handle_scan_verify(
     Ok(())
 }
 
+fn populate_chunkdownload_cache(
+    output_dir: &PathBuf,
+    tags: &HashMap<String, Vec<String>>,
+    selected_tags: &[String],
+    cache_dir: &PathBuf,
+) -> Result<()> {
+    let chunkdownload_dir = output_dir.join("ChunkDownload");
+    let mut copied = 0usize;
+    let mut missing = 0usize;
+
+    for tag in selected_tags {
+        let paths = match tags.get(tag) {
+            Some(p) => p,
+            None => continue,
+        };
+
+        for path in paths {
+            let filename = path.split('/').last().unwrap_or("");
+            if filename.is_empty() {
+                continue;
+            }
+
+            let src = cache_dir.join(filename);
+            if !src.exists() {
+                missing += 1;
+                continue;
+            }
+
+            let dest_dir = chunkdownload_dir.join(canonical_bundle_folder(tag));
+            std::fs::create_dir_all(&dest_dir)
+                .map_err(|e| wrap_disk_full_error(e, "while creating ChunkDownload dir"))?;
+
+            let dest = dest_dir.join(filename);
+            if !dest.exists() {
+                std::fs::copy(&src, &dest)
+                    .map_err(|e| wrap_disk_full_error(e, "while copying chunkdb"))?;
+                copied += 1;
+            }
+        }
+    }
+
+    if copied == 0 && missing > 0 {
+        return Err(anyhow!(
+            "No chunkdb files were copied ({} missing from cache)",
+            missing
+        ));
+    }
+
+    Ok(())
+}

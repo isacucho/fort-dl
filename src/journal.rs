@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
+use crate::config::canonical_bundle_folder;
 
 /// Information about an installed tag
 #[derive(Debug, Clone)]
@@ -15,22 +16,13 @@ pub struct TagInfo {
     pub is_optional: bool,
 }
 
-/// Determine the branch from the manifest ID
-/// Format: ++Fortnite+Release-XX.XX
-pub fn get_branch_from_manifest(_manifest_id: &str) -> String {
-    // The branch info isn't in the manifest ID, we need to use a default or read from somewhere
-    // For now, use a reasonable default based on current Fortnite version
-    "++Fortnite+Release-39.10".to_string()
-}
-
 /// Generate or update the ManifestArchive.journal file
 /// 
 /// Merges with existing journal if present, otherwise creates new one.
-/// Uses null timestamps (0001.01.01-00.00.00) for LastUpdateTime to prevent
-/// the game from running unnecessary repair/verification operations on startup.
 pub fn generate_journal(
     output_dir: &Path,
     manifest_id: &str,
+    branch: &str,
     installed_tags: &[String],
     tags_with_files: &[String],
     existing_journal: Option<&crate::scanner::JournalInfo>,
@@ -44,22 +36,28 @@ pub fn generate_journal(
 
     let mut file = File::create(&journal_path)?;
     let now: DateTime<Utc> = Utc::now();
-    // Use null timestamp for LastUpdateTime to skip verification
-    let null_timestamp = "0001.01.01-00.00.00";
     // Use current time for LastAccessTime (tracking purposes only)
     let access_timestamp = now.format("%Y.%m.%d-%H.%M.%S").to_string();
     let manifest_name = format!("{}.manifest", manifest_id);
-    let branch = get_branch_from_manifest(manifest_id);
 
     writeln!(file, "[ManifestVersion]")?;
     writeln!(file, "Version=1")?;
     writeln!(file, "Branch={}", branch)?;
     writeln!(file)?;
 
-    let mut all_tags: std::collections::HashSet<String> = installed_tags.iter().cloned().collect();
+    let mut installed_tags_canonical: std::collections::HashSet<String> = installed_tags
+        .iter()
+        .map(|t| canonical_bundle_folder(t).to_string())
+        .collect();
+    let tags_with_files_canonical: std::collections::HashSet<String> = tags_with_files
+        .iter()
+        .map(|t| canonical_bundle_folder(t).to_string())
+        .collect();
+
+    let mut all_tags: std::collections::HashSet<String> = installed_tags_canonical.clone();
     if let Some(existing) = existing_journal {
         for tag_name in existing.tags.keys() {
-            all_tags.insert(tag_name.clone());
+            all_tags.insert(canonical_bundle_folder(tag_name).to_string());
         }
     }
 
@@ -67,18 +65,22 @@ pub fn generate_journal(
     sorted_tags.sort();
 
     for tag in &sorted_tags {
-        let has_files = tags_with_files.contains(tag);
-        let is_new = installed_tags.contains(tag);
-        
-        let existing_tag = existing_journal
-            .and_then(|j| j.tags.get(tag));
+        let has_files = tags_with_files_canonical.contains(tag);
+        let is_new = installed_tags_canonical.contains(tag);
+
+        let existing_tag = existing_journal.and_then(|j| {
+            j.tags
+                .iter()
+                .find(|(name, _)| canonical_bundle_folder(name) == tag)
+                .map(|(_, info)| info)
+        });
         
         writeln!(file, "[{}]", tag)?;
         
         if has_files || (existing_tag.is_some() && existing_tag.unwrap().has_files()) {
             writeln!(file, "ManifestName={}", manifest_name)?;
             writeln!(file, "NextManifestName=")?;
-            writeln!(file, "LastUpdateTime={}", null_timestamp)?;
+            writeln!(file, "LastUpdateTime={}", access_timestamp)?;
             if is_new {
                 writeln!(file, "LastAccessTime={}", access_timestamp)?;
             } else if let Some(existing) = existing_tag {
@@ -139,25 +141,28 @@ pub struct BundleStateData {
 /// Generate InstallBundleManagerReportCache.json
 pub fn generate_install_bundle_report(
     output_dir: &Path,
+    target_version: &str,
     installed_tags: &[String],
     tag_sizes: &HashMap<String, u64>,
 ) -> std::io::Result<()> {
     let report_path = output_dir.join("InstallBundleManagerReportCache.json");
     let session_id = Uuid::new_v4().to_string().replace("-", "").to_uppercase();
-    
-    let bundles: Vec<BundleState> = installed_tags
-        .iter()
-        .map(|tag| {
-            let size = tag_sizes.get(tag).copied().unwrap_or(0);
-            BundleState {
-                name: tag.clone(),
-                state: BundleStateValue {
-                    state_type: "StateUpdated".to_string(),
-                    value: BundleStateData {
-                        downloaded_size: size,
-                    },
-                },
-            }
+
+    let mut canonical_sizes: HashMap<String, u64> = HashMap::new();
+    for tag in installed_tags {
+        let canonical = canonical_bundle_folder(tag).to_string();
+        let size = tag_sizes.get(tag).copied().unwrap_or(0);
+        *canonical_sizes.entry(canonical).or_insert(0) += size;
+    }
+
+    let bundles: Vec<BundleState> = canonical_sizes
+        .into_iter()
+        .map(|(name, downloaded_size)| BundleState {
+            name,
+            state: BundleStateValue {
+                state_type: "StateUpdated".to_string(),
+                value: BundleStateData { downloaded_size },
+            },
         })
         .collect();
 
@@ -167,7 +172,7 @@ pub fn generate_install_bundle_report(
         loaded_count: 1,
         source_reports: vec![SourceReport {
             source_type: "BuildPatchServices".to_string(),
-            target_version: "++Fortnite+Release-39.10-CL-48976544-Android".to_string(),
+            target_version: target_version.to_string(),
             bundles,
         }],
     };
@@ -179,4 +184,3 @@ pub fn generate_install_bundle_report(
 
     Ok(())
 }
-
